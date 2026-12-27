@@ -17,7 +17,7 @@ use crate::chart::flow::{ChartMode, Drawing, Flow, Frame};
 use crate::chart::sparkline::PathCache;
 use crate::collector;
 use crate::empty::{self, Body, Facts};
-use crate::history::{Histories, Reading};
+use crate::history::{ChartHistory, Reading};
 use crate::keys::{self, Hold, HoldPause};
 use crate::look::rf_settings::ThemePref;
 use crate::look::{self, Look, Sources};
@@ -205,7 +205,7 @@ pub struct TaskManager {
     elevated: bool,
     look: Look,
     sources: Sources,
-    histories: Histories,
+    charts: ChartHistory,
     /// What the machine is (processor, memory, graphics, network), read once in the background.
     hardware: Option<Arc<crate::win::hwinfo::Hardware>>,
     /// Each device's minute for the charts, built when a sample comes and not again until the next: the charts are
@@ -262,12 +262,7 @@ pub struct TaskManager {
     /// The CPU grid steps with the samples, never with the flowing chart's animation clock (66).
     logical_processors: bool,
     core_charts: Vec<crate::history::CoreChart>,
-    /// The Power panel: the breakdown now, its history and its charts.
-    power: crate::power::view::PowerPanel,
     perf_focus: FocusHandle,
-    /// The pages ignore new snapshots, so the numbers stand still while the user reads them. The histories keep
-    /// being fed: the charts and the stored history have no hole when it ends.
-    paused: bool,
     /// "Freeze all" is on: the pause is the user's, and only pressing it again ends it.
     frozen: bool,
     /// The rail shows icons only, by the user's choice.
@@ -403,7 +398,7 @@ impl TaskManager {
                 if let Some(minutes) = job.await {
                     let _ = this.update(cx, |this, cx| {
                         log::debug!("power history: {} minutes read", minutes.len());
-                        let ready = this.power.loaded(minutes, unix_now());
+                        let ready = this.charts.recording().power.loaded(minutes, unix_now());
                         this.write_power(ready);
                         cx.notify();
                     });
@@ -416,12 +411,13 @@ impl TaskManager {
         cx.spawn_in(window, async move |this, cx| {
             while let Some(snap) = snapshots.next().await {
                 let alive = this.update(cx, |this, cx| {
-                    this.histories.push(&snap);
+                    let data = this.charts.recording();
+                    data.histories.push(&snap);
                     // the power history records on, paused or not, as the other histories do
-                    let ready = this.power.sample(&snap, this.hardware.as_deref(), Instant::now(), unix_now());
+                    let ready = data.power.sample(&snap, this.hardware.as_deref(), Instant::now(), unix_now());
                     this.write_power(ready);
                     this.ask_usb(cx);
-                    if this.paused {
+                    if this.charts.paused() {
                         return;
                     }
                     this.processes.update(cx, |p, cx| p.apply(snap.clone(), cx));
@@ -458,7 +454,7 @@ impl TaskManager {
                 let alive = this.update(cx, |this, cx| {
                     // a paused window holds its last snapshot on purpose: that is not a stall
                     if !quiet
-                        && !this.paused
+                        && !this.charts.paused()
                         && this
                             .last
                             .as_ref()
@@ -516,7 +512,7 @@ impl TaskManager {
             cx.on_release(|this, _| {
                 let state_job = state::path().map(|path| (path, this.current_state()));
                 // the minute being recorded, so the next start's hour and day include it
-                let power_job = crate::power::log::path().map(|path| (path, this.power.tail())).filter(|(_, m)| !m.is_empty());
+                let power_job = crate::power::log::path().map(|path| (path, this.charts.recording().power.tail())).filter(|(_, m)| !m.is_empty());
                 if state_job.is_some() || power_job.is_some() {
                     // the writes run on their own thread and the exit waits only a moment for them: a slow or
                     // network profile folder must not hold the window's closing
@@ -550,7 +546,7 @@ impl TaskManager {
             elevated,
             look,
             sources,
-            histories: Histories::default(),
+            charts: ChartHistory::default(),
             hardware: None,
             readings: HashMap::new(),
             panel_caches: HashMap::new(),
@@ -591,9 +587,7 @@ impl TaskManager {
             hour: None,
             logical_processors: saved.logical_processors,
             core_charts: Vec::new(),
-            power: Default::default(),
             perf_focus: cx.focus_handle(),
-            paused: false,
             frozen: false,
             rail_collapsed: saved.rail_collapsed,
             skip_end_confirm: saved.skip_end_confirm,
@@ -635,14 +629,14 @@ impl TaskManager {
     }
 
     pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
-        if self.paused != paused {
-            self.paused = paused;
+        if self.charts.paused() != paused {
+            self.charts.set_paused(paused);
             if paused {
                 // the charts stop where they are; what comes meanwhile is kept in the histories only
                 self.flow.freeze(Instant::now());
                 // The grid can be opened during a hold. Keep the same minute even if it was closed (66).
                 if self.core_charts.is_empty() {
-                    self.core_charts = self.histories.core_charts();
+                    self.core_charts = self.charts.shown.histories.core_charts();
                 }
             } else {
                 self.flow.restart(Instant::now());
@@ -830,7 +824,7 @@ impl TaskManager {
     fn command_context(&self) -> registry::Context {
         registry::Context {
             page: self.page,
-            paused: self.paused,
+            paused: self.charts.paused(),
             rail_collapsed: self.rail_collapsed,
             details_open: self.inspector.0,
             elevated: self.elevated,
@@ -1038,11 +1032,11 @@ impl TaskManager {
     }
 
     fn refresh_core_charts(&mut self) {
-        if self.paused {
+        if self.charts.paused() {
             return;
         }
         if self.page == Page::Performance && self.expanded == Some(Device::Cpu) && self.logical_processors {
-            self.core_charts = self.histories.core_charts();
+            self.core_charts = self.charts.shown.histories.core_charts();
         } else {
             self.core_charts.clear();
         }
@@ -1074,10 +1068,10 @@ impl TaskManager {
     /// every ten minutes.
     fn ask_usb(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
-        if self.hardware.is_none() || !self.power.usb_due(now) {
+        if self.hardware.is_none() || !self.charts.recording().power.usb_due(now) {
             return;
         }
-        self.power.usb_asked(now);
+        self.charts.recording().power.usb_asked(now);
         let job = crate::blocking::run("hypertask-usb", || {
             let started = Instant::now();
             let u = crate::win::usb::read();
@@ -1086,7 +1080,7 @@ impl TaskManager {
         });
         cx.spawn(async move |this, cx| {
             if let Some(u) = job.await {
-                let _ = this.update(cx, |this, _| this.power.usb = Some(u));
+                let _ = this.update(cx, |this, _| this.charts.recording().power.usb = Some(u));
             }
         })
         .detach();
@@ -1095,14 +1089,14 @@ impl TaskManager {
     /// The Performance page with the device's panel open.
     pub fn open_device(&mut self, device: Device, window: &mut Window, cx: &mut Context<Self>) {
         self.expanded = Some(device);
-        self.hour = perf::Hour::of(&self.histories, device, self.gpu_memory.as_ref());
-        self.power.rebuild(device == Device::Power);
+        self.hour = perf::Hour::of(&self.charts.shown.histories, device, self.gpu_memory.as_ref());
+        self.charts.shown.power.rebuild(device == Device::Power);
         self.open(Page::Performance, window, cx);
     }
 
     /// Tells each tile of the strip how loaded its device is, for the amber a long heavy load earns.
     fn update_hot(&mut self, now: Instant) {
-        let h = &self.histories;
+        let h = &self.charts.shown.histories;
         let disk = match Tile::Disk.device(self.last.as_deref()) {
             Device::Disk(n) => h.disks.get(&n).and_then(|d| d.last()),
             _ => None,
@@ -1115,8 +1109,8 @@ impl TaskManager {
     pub fn toggle_panel(&mut self, device: Device, window: &mut Window, cx: &mut Context<Self>) {
         self.expanded = (self.expanded != Some(device)).then_some(device);
         self.refresh_core_charts();
-        self.hour = self.expanded.and_then(|d| perf::Hour::of(&self.histories, d, self.gpu_memory.as_ref()));
-        self.power.rebuild(self.expanded == Some(Device::Power));
+        self.hour = self.expanded.and_then(|d| perf::Hour::of(&self.charts.shown.histories, d, self.gpu_memory.as_ref()));
+        self.charts.shown.power.rebuild(self.expanded == Some(Device::Power));
         // Esc closes the open panel: the page needs the keyboard focus for that
         window.focus(&self.perf_focus, cx);
         cx.notify();
@@ -1126,7 +1120,7 @@ impl TaskManager {
         self.expanded = None;
         self.refresh_core_charts();
         self.hour = None;
-        self.power.rebuild(false);
+        self.charts.shown.power.rebuild(false);
         cx.notify();
     }
 
@@ -1153,16 +1147,16 @@ impl TaskManager {
     /// The graphics memory of the latest snapshot, and the open panel's hour that charts it.
     fn refresh_gpu_memory(&mut self) {
         self.gpu_memory = self.last.as_deref().and_then(|s| Usage::of(s, self.hardware.as_deref()));
-        self.hour = self.expanded.and_then(|d| perf::Hour::of(&self.histories, d, self.gpu_memory.as_ref()));
+        self.hour = self.expanded.and_then(|d| perf::Hour::of(&self.charts.shown.histories, d, self.gpu_memory.as_ref()));
     }
 
     /// The charts' data from the histories as they stand now; done once per sample.
     fn rebuild_readings(&mut self) {
         let devices = devices(self.last.as_deref());
-        self.readings = devices.iter().map(|&d| (d, self.histories.reading(d))).collect();
+        self.readings = devices.iter().map(|&d| (d, self.charts.shown.histories.reading(d))).collect();
         self.refresh_core_charts();
         self.refresh_gpu_memory();
-        self.power.rebuild(self.expanded == Some(Device::Power));
+        self.charts.shown.power.rebuild(self.expanded == Some(Device::Power));
         // a disk taken out leaves its caches behind otherwise
         self.panel_caches.retain(|d, _| devices.contains(d));
         for &d in &devices {
@@ -1613,7 +1607,7 @@ impl Render for TaskManager {
                             hot: std::array::from_fn(|i| self.hot[i].on()),
                             gpu_memory: self.gpu_memory.as_ref(),
                             gpu_view: self.gpu_view,
-                            gpu_load: self.histories.gpu.last(),
+                            gpu_load: self.charts.shown.histories.gpu.last(),
                         },
                         &look,
                         cx,
@@ -1649,7 +1643,7 @@ impl Render for TaskManager {
                     core_charts: &self.core_charts,
                     hour: self.hour.as_ref(),
                     sizes: &self.chart_sizes,
-                    power: &self.power,
+                    power: &self.charts.shown.power,
                     first_data,
                     sheen: crate::skeleton::phase_now(motion),
                 },
@@ -1693,7 +1687,7 @@ impl Render for TaskManager {
         let status = statusbar::render(
             StatusState {
                 snap: self.last.as_deref(),
-                paused: self.paused,
+                paused: self.charts.paused(),
                 elevated: self.elevated,
                 // the order of the table's rows is said only where there is a table
                 sorting_held: (self.page == Page::Processes).then(|| self.processes.read(cx).sorting_held(cx)),
