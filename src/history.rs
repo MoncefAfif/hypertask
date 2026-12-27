@@ -97,6 +97,38 @@ pub struct CoreChart {
 
 static EMPTY: History = History { points: VecDeque::new() };
 
+#[derive(Clone, Default)]
+pub struct ChartData {
+    pub histories: Histories,
+    pub power: crate::power::view::PowerPanel,
+}
+
+/// A panel can be opened during a Ctrl hold or Freeze all. Keep its hour and the Power panel
+/// on the same sample as the cards, while the collector and the power log keep recording.
+#[derive(Default)]
+pub struct ChartHistory {
+    pub shown: ChartData,
+    while_paused: Option<Box<ChartData>>,
+}
+
+impl ChartHistory {
+    pub fn recording(&mut self) -> &mut ChartData {
+        self.while_paused.as_deref_mut().unwrap_or(&mut self.shown)
+    }
+
+    pub fn paused(&self) -> bool {
+        self.while_paused.is_some()
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if paused {
+            self.while_paused.get_or_insert_with(|| Box::new(self.shown.clone()));
+        } else if let Some(recorded) = self.while_paused.take() {
+            self.shown = *recorded;
+        }
+    }
+}
+
 /// Every device's retained hour.
 #[derive(Clone, Debug, Default)]
 pub struct Histories {
@@ -356,6 +388,43 @@ mod tests {
             collect_ms: 0,
             power: Default::default(),
         }
+    }
+
+    #[test]
+    fn reopening_a_paused_panel_keeps_the_same_samples_until_resume() {
+        use crate::perf::Hour;
+        use crate::win::hwinfo::Hardware;
+        use crate::win::pdh::DeviceLoad;
+
+        let mut charts = ChartHistory::default();
+        let hw = Hardware::default();
+        let record = |charts: &mut ChartHistory, cpu, gpu, watts, second| {
+            let mut snap = snapshot_with(DeviceLoad { gpu: Some(gpu), ..Default::default() });
+            snap.cpu_total = cpu;
+            snap.power.cpu_package = Some(watts);
+            let data = charts.recording();
+            data.histories.push(&snap);
+            data.power.sample(&snap, Some(&hw), snap.taken, second);
+        };
+        let reopen = |charts: &ChartHistory| {
+            Hour::of(&charts.shown.histories, Device::Cpu, None).unwrap().seconds.unwrap()
+        };
+
+        record(&mut charts, 12.0, 20.0, 5.0, 120);
+        charts.set_paused(true);
+        charts.recording().power.usb = Some(crate::win::usb::UsbPower { declared_w: 2.5, ..Default::default() });
+        record(&mut charts, 90.0, 80.0, 45.0, 180);
+        assert_eq!(reopen(&charts).as_slice(), &[12.0]);
+        assert_eq!(charts.shown.histories.gpu.last(), Some(20.0));
+        let power = charts.shown.power.now.as_ref().unwrap();
+        assert_eq!((power.measured, power.usb_declared), (5.0, None));
+        assert_eq!(charts.recording().power.log.current().unwrap().minute, 3);
+
+        charts.set_paused(false);
+        assert_eq!(reopen(&charts).as_slice(), &[12.0, 90.0]);
+        assert_eq!(charts.shown.histories.gpu.last(), Some(80.0));
+        let power = charts.shown.power.now.as_ref().unwrap();
+        assert_eq!((power.measured, power.usb_declared), (45.0, Some(2.5)));
     }
 
     #[test]
