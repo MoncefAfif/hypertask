@@ -313,8 +313,11 @@ impl TaskManager {
         cx.spawn_in(window, async move |this, cx| {
             while let Some(sources) = look_sources.next().await {
                 let alive = this.update_in(cx, |this, window, cx| {
+                    rf_ui::wheel_pan::ON.store(sources.rf.middle_drag_scroll, std::sync::atomic::Ordering::Relaxed);
                     this.sources = sources;
                     this.refresh_look(window, cx);
+                    // (not only for a new look: the wheel's setting changes what the window listens to)
+                    cx.notify();
                 });
                 if alive.is_err() {
                     break; // dropping the receiver stops the watcher
@@ -1727,6 +1730,8 @@ impl Render for TaskManager {
             // every number in tabular digits: with a font such as Cal Sans the pair "7." is kerned so close that
             // "37.3 MB" read as "373 MB" and "127.0.0.1" as "1270.0.1"; a task manager's numbers must read right
             .font_features(text::tabular_digits())
+            // first, so it hears a press of the wheel before the page does
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             .child(
                 TitleBar::new()
                     .bg(p.titlebar_bg)
