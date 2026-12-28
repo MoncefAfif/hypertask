@@ -356,6 +356,8 @@ impl StartupView {
                 TableEvent::RightClickedRow(Some(ix)) => table.update(cx, |t, cx| {
                     if t.selected_row() != Some(*ix) {
                         t.set_selected_row(*ix, cx);
+                        // Selecting clears the row the menu needs when it opens, just as on the Processes page.
+                        t.set_right_clicked_row(Some(*ix), cx);
                     }
                 }),
                 TableEvent::ClearSelection => table.update(cx, |t, _| t.delegate_mut().selected = None),
