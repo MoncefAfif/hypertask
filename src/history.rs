@@ -180,7 +180,12 @@ pub struct NicHistory {
 impl Histories {
     pub fn push(&mut self, s: &Snapshot) {
         self.cpu.push(s.cpu_total);
-        self.mem.sample((s.mem_total > 0).then(|| (s.mem_used as f64 / s.mem_total as f64 * 100.0) as f32));
+        let memory = if s.mem_total > 0 {
+            Some((s.mem_used as f64 / s.mem_total as f64 * 100.0) as f32)
+        } else {
+            None
+        };
+        self.mem.sample(memory);
         let d = &s.devices;
         for disk in &d.disks {
             self.disks.entry(disk.number).or_default().push(disk.active);
