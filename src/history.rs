@@ -24,14 +24,25 @@ pub const NET_FLOOR: f64 = 1_000_000.0; // 1 Mbit/s, in bits per second
 #[derive(Clone, Debug, Default)]
 pub struct History {
     points: VecDeque<f32>,
+    missing: bool,
 }
 
 impl History {
     pub fn push(&mut self, v: f32) {
+        self.missing = false;
         if self.points.len() == RETAINED {
             self.points.pop_front();
         }
         self.points.push_back(v);
+    }
+
+    // A failed query keeps the history, but its last good point is no longer a live reading or a load warning.
+    fn sample(&mut self, value: Option<f32>) {
+        if let Some(v) = value {
+            self.push(v);
+        } else {
+            self.missing = true;
+        }
     }
 
     /// Oldest first.
@@ -46,7 +57,7 @@ impl History {
     }
 
     pub fn last(&self) -> Option<f32> {
-        self.points.back().copied()
+        if self.missing { None } else { self.points.back().copied() }
     }
 
     /// 0 when empty.
@@ -95,7 +106,7 @@ pub struct CoreChart {
     pub series: Arc<Series>,
 }
 
-static EMPTY: History = History { points: VecDeque::new() };
+static EMPTY: History = History { points: VecDeque::new(), missing: false };
 
 #[derive(Clone, Default)]
 pub struct ChartData {
@@ -169,21 +180,16 @@ pub struct NicHistory {
 impl Histories {
     pub fn push(&mut self, s: &Snapshot) {
         self.cpu.push(s.cpu_total);
-        if s.mem_total > 0 {
-            self.mem.push((s.mem_used as f64 / s.mem_total as f64 * 100.0) as f32);
-        }
+        self.mem.sample((s.mem_total > 0).then(|| (s.mem_used as f64 / s.mem_total as f64 * 100.0) as f32));
         let d = &s.devices;
         for disk in &d.disks {
             self.disks.entry(disk.number).or_default().push(disk.active);
         }
         // a disk taken out leaves the list
         self.disks.retain(|n, _| d.disks.iter().any(|disk| disk.number == *n));
-        if let (Some(rx), Some(tx)) = (d.net_rx_bps, d.net_tx_bps) {
-            self.net.push(rx.saturating_add(tx).saturating_mul(8) as f32);
-        }
-        if let Some(v) = d.gpu {
-            self.gpu.push(v);
-        }
+        let traffic = d.net_rx_bps.zip(d.net_tx_bps);
+        self.net.sample(traffic.map(|(rx, tx)| rx.saturating_add(tx).saturating_mul(8) as f32));
+        self.gpu.sample(d.gpu);
         self.push_cores(&d.cores, &d.core_gaps);
         for nic in &d.nics {
             let h = self.nics.entry(nic.name.clone()).or_default();
@@ -387,6 +393,35 @@ mod tests {
             uptime_secs: 0,
             collect_ms: 0,
             power: Default::default(),
+        }
+    }
+
+    #[test]
+    fn missing_counters_hide_the_last_load_until_a_new_reading_arrives() {
+        use crate::win::pdh::DeviceLoad;
+        let mut h = Histories::default();
+        let mut snap = snapshot_with(DeviceLoad {
+            gpu: Some(99.0), net_rx_bps: Some(125_000), net_tx_bps: Some(0), ..Default::default()
+        });
+        snap.mem_total = 100;
+        snap.mem_used = 50;
+        h.push(&snap);
+        h.push(&snapshot_with(DeviceLoad::default()));
+        for device in [Device::Gpu, Device::Network, Device::Memory] {
+            let reading = h.reading(device);
+            assert_eq!(reading.value, crate::text::NO_VALUE);
+            assert!(reading.chart.is_none());
+            assert!(h.hour(device).is_none());
+        }
+        assert_eq!(h.gpu.last(), None);
+        assert_eq!(h.mem.last(), None);
+
+        snap.devices.gpu = Some(0.0);
+        snap.devices.net_rx_bps = Some(0);
+        snap.mem_used = 0;
+        h.push(&snap);
+        for (device, first) in [(Device::Gpu, 99.0), (Device::Network, 1_000_000.0), (Device::Memory, 50.0)] {
+            assert_eq!(h.reading(device).chart.unwrap().values, [first, 0.0]);
         }
     }
 
