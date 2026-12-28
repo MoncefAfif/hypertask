@@ -10,7 +10,7 @@ use windows::Wdk::Graphics::Direct3D::{
 };
 use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
-use windows::Win32::System::Power::{GUID_DEVICE_BATTERY, GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Power::{BATTERY_INFORMATION, GUID_DEVICE_BATTERY, GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, RRF_RT_REG_QWORD,
     RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
@@ -164,6 +164,11 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
 
+fn battery_cycles(info: &[u8]) -> Option<u32> {
+    // The count is the last field of the record. Drivers without a counter report zero.
+    u32_at(info, std::mem::offset_of!(BATTERY_INFORMATION, CycleCount)).filter(|&v| v != 0)
+}
+
 fn battery() -> Option<Battery> {
     let mut sps = SYSTEM_POWER_STATUS::default();
     // SAFETY: a plain query into a valid struct.
@@ -190,14 +195,14 @@ fn battery() -> Option<Battery> {
         query.extend_from_slice(&tag.to_le_bytes());
         query.extend_from_slice(&0i32.to_le_bytes());
         query.extend_from_slice(&0u32.to_le_bytes());
-        if let Some(info) = dev.ioctl(IOCTL_BATTERY_QUERY_INFORMATION, &query, 40) {
-            // BATTERY_INFORMATION: Capabilities@0, DesignedCapacity@12, FullChargedCapacity@16, CycleCount@36
+        if let Some(info) = dev.ioctl(IOCTL_BATTERY_QUERY_INFORMATION, &query, size_of::<BATTERY_INFORMATION>()) {
+            // BATTERY_INFORMATION: Capabilities@0, DesignedCapacity@12, FullChargedCapacity@16
             let relative = u32_at(&info, 0).is_some_and(|c| c & 0x4000_0000 != 0);
             if !relative {
                 b.design_mwh = u32_at(&info, 12).filter(|&v| v != 0 && v != UNKNOWN);
                 b.full_mwh = u32_at(&info, 16).filter(|&v| v != 0 && v != UNKNOWN);
             }
-            b.cycles = u32_at(&info, 36).filter(|&v| v != 0);
+            b.cycles = battery_cycles(&info);
         }
         // BATTERY_WAIT_STATUS { BatteryTag, Timeout: 0, PowerState, LowCapacity, HighCapacity }
         let mut wait = Vec::with_capacity(20);
@@ -357,6 +362,16 @@ fn active_capture_users(capability: &str) -> Vec<DeviceUser> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn battery_cycles_come_from_the_last_word_of_the_information_record() {
+        let mut info = [0u8; 36];
+        info[28..32].copy_from_slice(&900u32.to_le_bytes()); // CriticalBias
+        assert_eq!(battery_cycles(&info), None);
+        info[32..36].copy_from_slice(&427u32.to_le_bytes());
+        assert_eq!(battery_cycles(&info), Some(427));
+        assert_eq!(battery_cycles(&info[..35]), None);
+    }
 
     #[test]
     fn a_battery_that_holds_less_than_it_was_built_for_is_worn() {
