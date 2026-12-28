@@ -344,8 +344,6 @@ impl ProcessesView {
     /// The command palette chose a process: it is selected in the list, with the search cleared and its group opened.
     /// False when it has ended since.
     pub fn reveal_process(&mut self, key: ProcKey, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        // setting the text from the code sends no change event: the table's filter is cleared by `reveal`
-        self.search.update(cx, |s, cx| s.set_value("", window, cx));
         let found = self.table.update(cx, |t, cx| {
             let found = t.delegate_mut().reveal(key);
             if found {
@@ -357,6 +355,10 @@ impl ProcessesView {
             cx.notify();
             found
         });
+        // Setting the text sends no change event. If the process ended, reveal kept the filter, so keep it visible.
+        if self.table.read(cx).delegate().view.filter.is_empty() {
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        }
         self.focus_table(window, cx);
         cx.notify();
         found
