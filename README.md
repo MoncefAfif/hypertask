@@ -96,7 +96,8 @@ CPU and 120 MB.
   goes back to the name, so the arrow in the header always says how the rows are ordered. Every column sorts.
 - The Now strip above the table: CPU, memory, disk, network and GPU as five tiles, each with its figure, a line of what
   it means (the processor's speed, memory used of the total, ...), its last minute flowing behind the text and the top
-  of its scale in the corner. A click sorts the table by the tile's column (the disk by I/O); a second click, or the
+  of its scale in the corner. A click sorts the table by the tile's column (the disk by I/O). If that column was
+  hidden, it returns at the end with its saved width. A second click, or the
   arrow in the tile's corner, opens the device on the Performance tab. A tile with a load of 80 % or more for 3 s turns
   amber, with a dot beside the figure, and goes back under 77 %. The strip folds away (a spring, 160 ms) when fewer
   than ten table rows would fit under it. Until Settings has the choice, `HYPERTASK_NOW_STRIP=auto|always|hidden` picks

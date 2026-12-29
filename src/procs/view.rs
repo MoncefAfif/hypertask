@@ -528,7 +528,7 @@ impl ProcessesView {
     /// The Now strip's tile asked for this sort. The header's arrow is part of the table's own columns, so they are
     /// read again.
     pub fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
-        self.update_table_as(Cause::Sort, cx, move |d| d.view.sort = sort);
+        self.update_table_as(Cause::Sort, cx, move |d| d.sort_from_tile(sort));
         self.table.update(cx, |t, cx| t.refresh(cx));
     }
 
