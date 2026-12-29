@@ -76,6 +76,8 @@ pub struct DeviceLoad {
     pub net_tx_bps: Option<u64>,
     /// The busiest GPU engine, 0..=100, as Task Manager's GPU figure.
     pub gpu: Option<f32>,
+    /// The busiest engine on each adapter, by the counter's LUID and physical node.
+    pub gpu_by_adapter: HashMap<String, f32>,
     /// The processors' current speed, MHz: the base frequency times the performance share.
     pub cpu_mhz: Option<u32>,
     /// Each process's GPU figure, 0..=100, as Task Manager's GPU column: its busiest engine. Processes that use
@@ -143,6 +145,7 @@ impl Counters {
             return DeviceLoad::default();
         }
         let gpu = array(self.gpu);
+        let (gpu_load, gpu_by_adapter) = gpu_loads(gpu.as_deref());
         let freq = value(self.cpu_freq, 0);
         let perf = value(self.cpu_perf, NOCAP100);
         let (rx, tx) = (array(self.net_rx), array(self.net_tx));
@@ -165,7 +168,8 @@ impl Counters {
             ),
             net_rx_bps: rx.map(|v| to_u64(v.iter().map(|(_, x)| x).sum())),
             net_tx_bps: tx.map(|v| to_u64(v.iter().map(|(_, x)| x).sum())),
-            gpu: gpu.as_deref().map(busiest_engine),
+            gpu: gpu_load,
+            gpu_by_adapter,
             cpu_mhz: freq.zip(perf).map(|(f, p)| (f * p / 100.0).round().max(0.0) as u32),
             gpu_by_pid: gpu.as_deref().map(per_process).unwrap_or_default(),
         }
@@ -243,13 +247,25 @@ fn read_array(counter: Option<PDH_HCOUNTER>, extra: u32, mut gap: Option<&mut dy
 
 /// Task Manager's GPU figure: the per-process shares of each engine added up, and the busiest engine of any adapter.
 /// An instance is named `pid_<n>_luid_<a>_<b>_phys_<p>_eng_<e>_engtype_<type>`; the engine is everything from `luid`.
-fn busiest_engine(instances: &[(String, f64)]) -> f32 {
+fn gpu_loads(instances: Option<&[(String, f64)]>) -> (Option<f32>, HashMap<String, f32>) {
+    let Some(instances) = instances else { return (None, HashMap::new()) };
     let mut engines: HashMap<&str, f64> = HashMap::new();
     for (name, v) in instances {
         let engine = name.find("luid_").map_or(name.as_str(), |i| &name[i..]);
         *engines.entry(engine).or_default() += v;
     }
-    engines.values().fold(0.0f64, |m, v| m.max(*v)).clamp(0.0, 100.0) as f32
+    // Keep the busiest engine per adapter for Power as well as the busiest one overall for Performance.
+    let mut busiest = 0.0f32;
+    let mut adapters: HashMap<&str, f32> = HashMap::new();
+    for (engine, total) in engines {
+        let load = total.clamp(0.0, 100.0) as f32;
+        busiest = busiest.max(load);
+        if let Some((adapter, _)) = engine.split_once("_eng_") {
+            let peak = adapters.entry(adapter).or_default();
+            *peak = peak.max(load);
+        }
+    }
+    (Some(busiest), adapters.into_iter().map(|(a, v)| (a.to_owned(), v)).collect())
 }
 
 /// A PhysicalDisk instance name: the disk's number, then its drive letters ("1 C: E:"); `_Total` is not a disk.
@@ -368,9 +384,24 @@ mod tests {
             i("pid_11_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 15.0),
             i("pid_10_luid_0x0_0x1_phys_0_eng_3_engtype_VideoDecode", 30.0),
         ];
-        assert_eq!(busiest_engine(&v), 35.0);
-        assert_eq!(busiest_engine(&[]), 0.0);
-        assert_eq!(busiest_engine(&[i("pid_1_luid_x_eng_0", 250.0)]), 100.0);
+        assert_eq!(gpu_loads(Some(&v)).0, Some(35.0));
+        assert_eq!(gpu_loads(Some(&[])).0, Some(0.0));
+        assert_eq!(gpu_loads(None).0, None);
+        assert_eq!(gpu_loads(Some(&[i("pid_1_luid_x_eng_0", 250.0)])).0, Some(100.0));
+    }
+
+    #[test]
+    fn each_adapter_gets_its_own_busiest_engine() {
+        let v = [
+            ("pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D".into(), 60.0),
+            ("pid_2_luid_0x0_0x1_phys_0_eng_0_engtype_3D".into(), 45.0),
+            ("pid_1_luid_0x0_0x2_phys_0_eng_0_engtype_3D".into(), 15.0),
+            ("pid_1_luid_0x0_0x2_phys_0_eng_1_engtype_Copy".into(), 25.0),
+        ];
+        let (overall, cards) = gpu_loads(Some(&v));
+        assert_eq!(overall, Some(100.0));
+        assert_eq!(cards["luid_0x0_0x1_phys_0"], 100.0);
+        assert_eq!(cards["luid_0x0_0x2_phys_0"], 25.0);
     }
 
     #[test]
