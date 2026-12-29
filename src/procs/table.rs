@@ -365,6 +365,16 @@ impl ProcTable {
         self.rebuild();
     }
 
+    pub fn sort_from_tile(&mut self, sort: Sort) {
+        // A sort needs a visible header for its arrow and to be restored at the next start (18).
+        if let Some(col) = Col::ALL.into_iter().find(|c| c.sort() == sort.key)
+            && !self.columns.contains(col)
+        {
+            self.columns = self.columns.toggled(col);
+        }
+        self.view.sort = sort;
+    }
+
     /// The column at a place in the table.
     fn col(&self, col_ix: usize) -> Col {
         self.columns.cols().get(col_ix).copied().unwrap_or(Col::Name)
@@ -1001,6 +1011,27 @@ mod tests {
         for i in 0..=ms / 16 {
             t.tick(base + Duration::from_millis(i * 16));
         }
+    }
+
+    #[test]
+    fn a_tile_sort_brings_back_the_column_with_its_saved_width() {
+        use crate::procs::columns::{Col, ColumnSet};
+        let mut t = table();
+        let mut columns = ColumnSet::from_keys(["name", "gpu", "cpu", "pid"]);
+        columns.resized([310., 90., 125., 85.]);
+        t.set_columns(columns.toggled(Col::Cpu));
+        let sort = Sort { key: SortKey::Cpu, desc: true };
+        t.sort_from_tile(sort);
+        assert_eq!(t.columns.cols(), &[Col::Name, Col::Gpu, Col::Pid, Col::Cpu]);
+        assert_eq!(t.columns.width(Col::Cpu), 125.);
+
+        let mut reopened = table();
+        reopened.view.sort = t.view.sort;
+        reopened.set_columns(ColumnSet::from_keys(t.columns.keys()));
+        assert_eq!(reopened.view.sort, sort);
+
+        t.sort_from_tile(Sort { key: SortKey::Gpu, desc: true });
+        assert_eq!(t.columns.cols(), &[Col::Name, Col::Gpu, Col::Pid, Col::Cpu]);
     }
 
     #[test]
