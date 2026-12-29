@@ -174,6 +174,12 @@ Healthy/Failing, temperature, percentage of rated endurance used and available s
 (SMART). NVMe health is read only behind Microsoft's `stornvme` miniport; SMART for SATA drives needs administrator
 rights and shows when HyperTask runs elevated.
 
+Closing the window exits HyperTask by default. To keep the last hour of CPU, memory, disk, network and GPU usage
+in memory, open **Task Manager and settings** in the title bar and turn on **Keep recording usage when the window closes**.
+While the window is closed, HyperTask samples those counters once a second and shows a tray icon. Click it or start
+HyperTask again to see the history. Right-click the icon for **Open HyperTask** and **Quit**. Quitting discards the
+in-memory history. Process details and the separate power log are collected only with the window open.
+
 Open the CPU panel and choose **Logical processors** to see the last minute of load on each processor. You can also
 right-click the CPU card and choose **Change graph to**. Each graph uses the same 0–100% scale and updates once a
 second. On hybrid CPUs, P marks performance cores, E efficiency cores and LP-E low-power efficiency cores. If Windows
