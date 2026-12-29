@@ -166,16 +166,16 @@ impl ProcTable {
         self.held = false;
         if cause == Cause::Snapshot {
             let live: Vec<RowKey> = new.iter().map(|r| r.key.clone()).collect();
-            if anim::survivors_reordered(&shown, &live) {
-                if !self.order_frozen && self.reorder_allowed(now) {
+            if !self.order_frozen && self.reorder_allowed(now) {
+                if anim::survivors_reordered(&shown, &live) {
                     spring = REORDER;
-                } else {
-                    // the ranks stay as they are on screen; only the numbers change
-                    self.held = true;
-                    self.view.ranks = Some(anim::ranks(&shown));
-                    new = build_rows(&snap, &self.view);
-                    self.view.ranks = None;
                 }
+            } else if !live.starts_with(&shown) {
+                // A new process can push the row under the pointer away even if no two old rows swapped.
+                self.view.ranks = Some(anim::ranks(&shown));
+                new = build_rows(&snap, &self.view);
+                self.view.ranks = None;
+                self.held = new.iter().map(|r| &r.key).ne(live.iter());
             }
             // a process that ended stays a moment as a fading row
             let still: std::collections::HashSet<&RowKey> = new.iter().map(|r| &r.key).collect();
@@ -1115,6 +1115,40 @@ mod tests {
         t.order_frozen = false;
         feed(&mut t, vec![p(1, 1.0), p(2, 5.0)], Cause::Snapshot);
         assert_eq!(pids(&t), vec![2, 1]);
+    }
+
+    #[test]
+    fn a_new_busy_process_waits_behind_the_rows_held_in_place() {
+        for frozen in [false, true] {
+            let mut t = table();
+            feed(&mut t, vec![p(1, 9.0), p(2, 5.0)], Cause::Reset);
+            if frozen {
+                t.order_frozen = true;
+            } else {
+                pointer_busy(&mut t);
+            }
+            let sample = || vec![p(1, 8.0), p(2, 5.0), p(3, 12.0)];
+            feed(&mut t, sample(), Cause::Snapshot);
+            assert_eq!(pids(&t), vec![1, 2, 3]);
+            assert_eq!(t.rows[0].cpu, 8.0);
+            assert!(t.held);
+
+            t.order_frozen = false;
+            pointer_rested(&mut t);
+            feed(&mut t, sample(), Cause::Snapshot);
+            assert_eq!(pids(&t), vec![3, 1, 2]);
+            assert!(!t.held);
+        }
+    }
+
+    #[test]
+    fn a_new_row_already_at_the_end_does_not_report_sorting_held() {
+        let mut t = table();
+        t.order_frozen = true;
+        feed(&mut t, vec![p(1, 9.0)], Cause::Reset);
+        feed(&mut t, vec![p(1, 9.0), p(2, 5.0)], Cause::Snapshot);
+        assert_eq!(pids(&t), vec![1, 2]);
+        assert!(!t.held);
     }
 
     #[test]
