@@ -303,14 +303,33 @@ impl TableDelegate for StartupTable {
     }
 }
 
+#[derive(Default)]
+enum Refresh {
+    #[default]
+    Idle,
+    Reading,
+    Queued,
+}
+
+impl Refresh {
+    fn request(&mut self) -> bool {
+        let idle = matches!(self, Self::Idle);
+        *self = if idle { Self::Reading } else { Self::Queued };
+        idle
+    }
+
+    fn finish(&mut self) -> bool {
+        matches!(std::mem::take(self), Self::Queued)
+    }
+}
+
 pub struct StartupView {
     table: Entity<TableState<StartupTable>>,
     search: Entity<InputState>,
     focus: FocusHandle,
     shown: bool,
     loaded: bool,
-    /// A read is on its way (one at a time: a hung call is never joined by a second).
-    reading: bool,
+    refresh: Refresh,
     error: Option<String>,
     waiting_since: Option<Instant>,
     check_armed: bool,
@@ -370,7 +389,7 @@ impl StartupView {
             focus: cx.focus_handle(),
             shown: false,
             loaded: false,
-            reading: false,
+            refresh: Refresh::default(),
             error: None,
             waiting_since: None,
             check_armed: false,
@@ -427,12 +446,11 @@ impl StartupView {
         });
     }
 
-    /// Reads the list on a thread of its own. A second ask while one is on its way does nothing.
+    /// An entry can change while the worker looks up publishers. Queue one fresh read instead of running two.
     fn reload(&mut self, cx: &mut Context<Self>) {
-        if self.reading {
+        if !self.refresh.request() {
             return;
         }
-        self.reading = true;
         let job = Box::pin(crate::blocking::run("hypertask-startup", || {
             crate::win::startup::list()
                 .into_iter()
@@ -454,7 +472,13 @@ impl StartupView {
                 }
             };
             let _ = this.update(cx, |this, cx| {
-                this.reading = false;
+                if this.refresh.finish() {
+                    // The result predates a refresh request. Opening a hidden tab will read it again anyway.
+                    if this.shown {
+                        this.reload(cx);
+                    }
+                    return;
+                }
                 match answer {
                     Some(rows) => {
                         this.loaded = true;
@@ -736,6 +760,18 @@ mod tests {
             selected: None,
             palette: Palette::dark(None),
         }
+    }
+
+    #[test]
+    fn changes_during_a_startup_read_get_one_fresh_list() {
+        let mut refresh = super::Refresh::default();
+        assert!(refresh.request()); // opening the tab
+        assert!(!refresh.request()); // a change finished while publishers were being read
+        assert!(!refresh.request()); // another change must not start a parallel reader
+        assert!(refresh.finish(), "the pending change needs a fresh list");
+        assert!(refresh.request());
+        assert!(!refresh.finish(), "one extra read covers both changes");
+        assert!(refresh.request()); // a later visit reads normally
     }
 
     #[test]
