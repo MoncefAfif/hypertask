@@ -187,11 +187,17 @@ impl Histories {
         };
         self.mem.sample(memory);
         let d = &s.devices;
-        for disk in &d.disks {
-            self.disks.entry(disk.number).or_default().push(disk.active);
+        // A failed query also returns an empty list. Wait for disk readings before retiring a drive.
+        if d.disks.is_empty() {
+            for h in self.disks.values_mut() {
+                h.sample(None);
+            }
+        } else {
+            for disk in &d.disks {
+                self.disks.entry(disk.number).or_default().push(disk.active);
+            }
+            self.disks.retain(|n, _| d.disks.iter().any(|disk| disk.number == *n));
         }
-        // a disk taken out leaves the list
-        self.disks.retain(|n, _| d.disks.iter().any(|disk| disk.number == *n));
         let traffic = d.net_rx_bps.zip(d.net_tx_bps);
         self.net.sample(traffic.map(|(rx, tx)| rx.saturating_add(tx).saturating_mul(8) as f32));
         self.gpu.sample(d.gpu);
@@ -380,6 +386,21 @@ mod tests {
         assert!(h.reading(Device::Disk(7)).chart.is_none());
         h.net.push(10.0);
         assert_eq!(h.reading(Device::Network).chart.unwrap().max, NET_FLOOR as f32);
+    }
+
+    #[test]
+    fn a_failed_disk_query_does_not_erase_the_hour_or_show_the_last_load() {
+        use crate::win::pdh::{DeviceLoad, DiskLoad};
+        let disk = |number, active| DiskLoad { number, active, ..Default::default() };
+        let mut h = Histories::default();
+        h.push(&snapshot_with(DeviceLoad { disks: vec![disk(0, 80.), disk(1, 50.)], ..Default::default() }));
+        h.push(&snapshot_with(DeviceLoad::default()));
+        assert!(h.hour(Device::Disk(0)).is_none());
+        assert!(h.reading(Device::Disk(0)).chart.is_none());
+
+        h.push(&snapshot_with(DeviceLoad { disks: vec![disk(0, 15.)], ..Default::default() }));
+        assert_eq!(h.hour(Device::Disk(0)).unwrap().0, [80., 15.]);
+        assert!(!h.disks.contains_key(&1));
     }
 
     fn snapshot_with(devices: crate::win::pdh::DeviceLoad) -> Snapshot {
