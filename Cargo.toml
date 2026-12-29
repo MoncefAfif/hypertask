@@ -22,7 +22,9 @@ anyhow = "1"
 toml = "0.8"
 log = "0.4"
 # What Windows starts at sign-in: rustyfiles' own list code (no Windows API inside), the same rev as rf-glass below.
-rf-startup = { git = "https://github.com/gelenmedya/rustyfiles", rev = "988f388da64e3e588fbe7f3f10ea89c4135817a3" }
+rf-startup = { git = "https://github.com/gelenmedya/rustyfiles", rev = "ea2ab81451385a2b0c0c61b1f77fb7710f119942" }
+# The wheel held to move a list (`wheel_pan`): rustyfiles' own, so both programs do it the same. The same rev again.
+rf-ui = { git = "https://github.com/gelenmedya/rustyfiles", rev = "ea2ab81451385a2b0c0c61b1f77fb7710f119942" }
 env_logger = "0.11"
 
 [build-dependencies]
@@ -30,8 +32,8 @@ env_logger = "0.11"
 embed-resource = "3"
 
 [target.'cfg(windows)'.dependencies]
-# HyperGlass: rustyfiles' live glass engine (no GPUI in it), from the rustyfiles main the release went out with
-rf-glass = { git = "https://github.com/gelenmedya/rustyfiles", rev = "988f388da64e3e588fbe7f3f10ea89c4135817a3" }
+# HyperGlass: rustyfiles' live glass engine (no GPUI in it)
+rf-glass = { git = "https://github.com/gelenmedya/rustyfiles", rev = "ea2ab81451385a2b0c0c61b1f77fb7710f119942" }
 windows = { version = "0.62", features = [
     "Wdk_Graphics_Direct3D",
     "Wdk_System_SystemInformation",
