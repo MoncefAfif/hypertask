@@ -10,7 +10,9 @@ use windows::Wdk::Graphics::Direct3D::{
 };
 use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
-use windows::Win32::System::Power::{BATTERY_INFORMATION, GUID_DEVICE_BATTERY, GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Power::{
+    BATTERY_CAPACITY_RELATIVE, BATTERY_INFORMATION, GUID_DEVICE_BATTERY, GetSystemPowerStatus, SYSTEM_POWER_STATUS,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, RRF_RT_REG_QWORD,
     RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
@@ -169,6 +171,14 @@ fn battery_cycles(info: &[u8]) -> Option<u32> {
     u32_at(info, std::mem::offset_of!(BATTERY_INFORMATION, CycleCount)).filter(|&v| v != 0)
 }
 
+fn battery_watts(st: &[u8], capabilities: Option<u32>) -> Option<f32> {
+    // Relative batteries report arbitrary units per hour. Without the flags we cannot tell which unit we got.
+    if capabilities? & BATTERY_CAPACITY_RELATIVE != 0 {
+        return None;
+    }
+    u32_at(st, 12).filter(|&v| v != UNKNOWN_RATE).map(|r| r as i32 as f32 / 1000.0)
+}
+
 fn battery() -> Option<Battery> {
     let mut sps = SYSTEM_POWER_STATUS::default();
     // SAFETY: a plain query into a valid struct.
@@ -195,10 +205,11 @@ fn battery() -> Option<Battery> {
         query.extend_from_slice(&tag.to_le_bytes());
         query.extend_from_slice(&0i32.to_le_bytes());
         query.extend_from_slice(&0u32.to_le_bytes());
-        if let Some(info) = dev.ioctl(IOCTL_BATTERY_QUERY_INFORMATION, &query, size_of::<BATTERY_INFORMATION>()) {
+        let info = dev.ioctl(IOCTL_BATTERY_QUERY_INFORMATION, &query, size_of::<BATTERY_INFORMATION>());
+        let capabilities = info.as_deref().and_then(|info| u32_at(info, 0));
+        if let Some(info) = info {
             // BATTERY_INFORMATION: Capabilities@0, DesignedCapacity@12, FullChargedCapacity@16
-            let relative = u32_at(&info, 0).is_some_and(|c| c & 0x4000_0000 != 0);
-            if !relative {
+            if capabilities.is_some_and(|c| c & BATTERY_CAPACITY_RELATIVE == 0) {
                 b.design_mwh = u32_at(&info, 12).filter(|&v| v != 0 && v != UNKNOWN);
                 b.full_mwh = u32_at(&info, 16).filter(|&v| v != 0 && v != UNKNOWN);
             }
@@ -209,12 +220,12 @@ fn battery() -> Option<Battery> {
         wait.extend_from_slice(&tag.to_le_bytes());
         wait.extend_from_slice(&[0u8; 16]);
         if let Some(st) = dev.ioctl(IOCTL_BATTERY_QUERY_STATUS, &wait, 16) {
-            // BATTERY_STATUS: PowerState@0, Capacity@4, Voltage@8, Rate@12 (mW, negative while discharging)
+            // BATTERY_STATUS: PowerState@0, Capacity@4, Voltage@8, Rate@12 (negative while discharging)
             let power = u32_at(&st, 0).unwrap_or(0);
             b.charging = power & POWER_CHARGING != 0;
             b.on_ac = b.on_ac || power & POWER_ON_LINE != 0;
             b.volts = u32_at(&st, 8).filter(|&v| v != UNKNOWN).map(|mv| mv as f32 / 1000.0);
-            b.watts = u32_at(&st, 12).filter(|&v| v != UNKNOWN_RATE).map(|r| r as i32 as f32 / 1000.0);
+            b.watts = battery_watts(&st, capabilities);
         }
         break;
     }
@@ -371,6 +382,20 @@ mod tests {
         info[32..36].copy_from_slice(&427u32.to_le_bytes());
         assert_eq!(battery_cycles(&info), Some(427));
         assert_eq!(battery_cycles(&info[..35]), None);
+    }
+
+    #[test]
+    fn a_relative_battery_rate_is_not_a_power_measurement() {
+        let mut st = [0u8; 16];
+        st[12..].copy_from_slice(&(-12_000i32).to_le_bytes());
+        assert_eq!(battery_watts(&st, Some(0)), Some(-12.0));
+        assert_eq!(battery_watts(&st, Some(BATTERY_CAPACITY_RELATIVE)), None);
+        assert_eq!(battery_watts(&st, None), None);
+        assert_eq!(battery_watts(&st[..15], Some(0)), None);
+        st[12..].copy_from_slice(&4500i32.to_le_bytes());
+        assert_eq!(battery_watts(&st, Some(0)), Some(4.5));
+        st[12..].copy_from_slice(&UNKNOWN_RATE.to_le_bytes());
+        assert_eq!(battery_watts(&st, Some(0)), None);
     }
 
     #[test]
