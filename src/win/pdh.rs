@@ -87,6 +87,7 @@ pub struct DeviceLoad {
 
 pub struct Counters {
     query: PDH_HQUERY,
+    history_only: bool,
     disk_idle: Option<PDH_HCOUNTER>,
     disk_read: Option<PDH_HCOUNTER>,
     disk_write: Option<PDH_HCOUNTER>,
@@ -107,6 +108,15 @@ unsafe impl Send for Counters {}
 impl Counters {
     /// `None` when PDH can't be opened (its service broken or disabled): the devices then show "—".
     pub fn open() -> Option<Counters> {
+        Self::query(false)
+    }
+
+    /// Closed to the tray, only collect the counters that go into the charts (48).
+    pub fn history() -> Option<Counters> {
+        Self::query(true)
+    }
+
+    fn query(history_only: bool) -> Option<Counters> {
         let mut query = PDH_HQUERY::default();
         if unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) } != 0 {
             log::warn!("performance counters are unavailable");
@@ -123,16 +133,18 @@ impl Counters {
                 None
             }
         };
+        let detail = |path: &str| if history_only { None } else { add(path) };
         Some(Counters {
+            history_only,
             disk_idle: add(r"\PhysicalDisk(*)\% Idle Time"),
-            disk_read: add(r"\PhysicalDisk(*)\Disk Read Bytes/sec"),
-            disk_write: add(r"\PhysicalDisk(*)\Disk Write Bytes/sec"),
-            disk_response: add(r"\PhysicalDisk(*)\Avg. Disk sec/Transfer"),
+            disk_read: detail(r"\PhysicalDisk(*)\Disk Read Bytes/sec"),
+            disk_write: detail(r"\PhysicalDisk(*)\Disk Write Bytes/sec"),
+            disk_response: detail(r"\PhysicalDisk(*)\Avg. Disk sec/Transfer"),
             net_rx: add(r"\Network Interface(*)\Bytes Received/sec"),
             net_tx: add(r"\Network Interface(*)\Bytes Sent/sec"),
             gpu: add(r"\GPU Engine(*)\Utilization Percentage"),
-            cpu_freq: add(r"\Processor Information(_Total)\Processor Frequency"),
-            cpu_perf: add(r"\Processor Information(_Total)\% Processor Performance"),
+            cpu_freq: detail(r"\Processor Information(_Total)\Processor Frequency"),
+            cpu_perf: detail(r"\Processor Information(_Total)\% Processor Performance"),
             core_time: add(r"\Processor Information(*)\% Processor Time"),
             gpu_dedicated: add(r"\GPU Adapter Memory(*)\Dedicated Usage"),
             gpu_shared: add(r"\GPU Adapter Memory(*)\Shared Usage"),
@@ -171,7 +183,7 @@ impl Counters {
             gpu: gpu_load,
             gpu_by_adapter,
             cpu_mhz: freq.zip(perf).map(|(f, p)| (f * p / 100.0).round().max(0.0) as u32),
-            gpu_by_pid: gpu.as_deref().map(per_process).unwrap_or_default(),
+            gpu_by_pid: if self.history_only { HashMap::new() } else { gpu.as_deref().map(per_process).unwrap_or_default() },
         }
     }
 }

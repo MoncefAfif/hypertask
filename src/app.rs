@@ -17,7 +17,7 @@ use crate::chart::flow::{ChartMode, Drawing, Flow, Frame};
 use crate::chart::sparkline::PathCache;
 use crate::collector;
 use crate::empty::{self, Body, Facts};
-use crate::history::{ChartHistory, Reading};
+use crate::history::{ChartHistory, Histories, Reading};
 use crate::keys::{self, Hold, HoldPause};
 use crate::look::rf_settings::ThemePref;
 use crate::look::{self, Look, Sources};
@@ -268,6 +268,7 @@ pub struct TaskManager {
     /// The rail shows icons only, by the user's choice.
     rail_collapsed: bool,
     skip_end_confirm: bool,
+    record_while_closed: bool,
     search: crate::search::Settings,
     /// One focus target per rail entry, in `Page::ALL` order.
     rail_focus: Vec<FocusHandle>,
@@ -292,6 +293,9 @@ pub struct TaskManager {
     /// A redraw for the skeleton's or the stall's moment is waiting on a timer.
     wait_armed: bool,
     _subs: Vec<Subscription>,
+    // Closing the window must drop both receivers even if the workers have nothing new to send (48).
+    _look_task: Task<()>,
+    _snapshot_task: Task<()>,
     /// HyperTask's Start menu shortcut and its key (issue 1); `None` until it has been read.
     shortcut: Option<crate::win::shortcut::State>,
     /// Only the latest background read may update the Task Manager menu (40).
@@ -301,7 +305,7 @@ pub struct TaskManager {
 }
 
 impl TaskManager {
-    pub fn new(theme_arg: Option<ThemePref>, saved: State, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(theme_arg: Option<ThemePref>, saved: State, histories: Histories, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // the look first: the components created below read gpui-kit's theme. Until the watcher has read rustyfiles'
         // settings, the theme rustyfiles passed is used, so the first frame is already in the right colours.
         let mut sources = Sources::default();
@@ -310,7 +314,7 @@ impl TaskManager {
         look::apply(&look, &sources.rf, window, cx);
 
         let mut look_sources = look::watch::watch(theme_arg);
-        cx.spawn_in(window, async move |this, cx| {
+        let look_task = cx.spawn_in(window, async move |this, cx| {
             while let Some(sources) = look_sources.next().await {
                 let alive = this.update_in(cx, |this, window, cx| {
                     rf_ui::wheel_pan::ON.store(sources.rf.middle_drag_scroll, std::sync::atomic::Ordering::Relaxed);
@@ -323,8 +327,7 @@ impl TaskManager {
                     break; // dropping the receiver stops the watcher
                 }
             }
-        })
-        .detach();
+        });
         cx.observe_window_appearance(window, |this, window, cx| this.refresh_look(window, cx))
             .detach();
 
@@ -411,11 +414,16 @@ impl TaskManager {
         }
 
         let mut snapshots = collector::spawn();
-        cx.spawn_in(window, async move |this, cx| {
+        let mut resuming = histories.cpu.last().is_some();
+        let snapshot_task = cx.spawn_in(window, async move |this, cx| {
             while let Some(snap) = snapshots.next().await {
                 let alive = this.update(cx, |this, cx| {
                     let data = this.charts.recording();
-                    data.histories.push(&snap);
+                    // The first pass primes the rate counters. Keep the recorded samples until rates are ready (48).
+                    if !resuming {
+                        data.histories.push(&snap);
+                    }
+                    resuming = false;
                     // the power history records on, paused or not, as the other histories do
                     let ready = data.power.sample(&snap, this.hardware.as_deref(), Instant::now(), unix_now());
                     this.write_power(ready);
@@ -436,8 +444,7 @@ impl TaskManager {
                 // The charts flow on their own clock (`chart::flow`): `render` asks for the frames it needs, so
                 // there is no timer here.
             }
-        })
-        .detach();
+        });
 
         // A stalled collector sends nothing, so nothing would redraw: tick once a second, but redraw only while the
         // data is stale (the warning counts the seconds). Fresh data redraws on its own when a snapshot arrives.
@@ -594,6 +601,7 @@ impl TaskManager {
             frozen: false,
             rail_collapsed: saved.rail_collapsed,
             skip_end_confirm: saved.skip_end_confirm,
+            record_while_closed: saved.record_while_closed,
             search: saved.search,
             rail_focus: Page::ALL.iter().map(|_| cx.focus_handle().tab_stop(true)).collect(),
             hold: HoldPause::default(),
@@ -612,9 +620,12 @@ impl TaskManager {
             replacement_read: None,
             changing_replacement: false,
             _subs: subs,
+            _look_task: look_task,
+            _snapshot_task: snapshot_task,
         };
         this.refresh_replacement(cx);
-        // the charts show "—" from the first frame, before any snapshot
+        // On reopening, show the measurements taken while the window was closed (48).
+        this.charts.shown.histories = histories;
         this.rebuild_readings();
         // so the keys of the page act from the first moment
         this.focus_page(window, cx);
@@ -947,6 +958,15 @@ impl TaskManager {
         cx.notify();
     }
 
+    /// Keep only the usage data and settings. During a pause the recording is newer than the frozen charts (48).
+    pub fn take_recording(&mut self) -> Option<(State, Histories)> {
+        if !self.record_while_closed {
+            return None;
+        }
+        let histories = std::mem::take(&mut self.charts.recording().histories);
+        Some((self.current_state(), histories))
+    }
+
     /// What is kept for the next start.
     fn current_state(&self) -> State {
         State {
@@ -960,6 +980,7 @@ impl TaskManager {
             columns: Some(self.columns.keys().into_iter().map(String::from).collect()),
             column_widths: self.columns.saved_widths(),
             skip_end_confirm: self.skip_end_confirm,
+            record_while_closed: self.record_while_closed,
             search: self.search.clone(),
             gpu_tile_view: Some(self.gpu_view.key().into()),
             logical_processors: self.logical_processors,
@@ -1443,6 +1464,7 @@ impl TaskManager {
         let this = cx.entity().downgrade();
         let replacement = self.replacement.clone();
         let skip_end_confirm = self.skip_end_confirm;
+        let record_while_closed = self.record_while_closed;
         let engine = self.search.label();
         let task_manager = Button::new("task-manager-menu")
             .icon(Icon::new(IconName::Info).path("icons/app-window.svg"))
@@ -1507,7 +1529,19 @@ impl TaskManager {
                             let _ = this.update(cx, |t, cx| t.toggle_skip_end_confirm(cx));
                         }
                     });
-                menu.item(open_real).separator().item(search_item).item(skip_item)
+                let record_item = PopupMenuItem::new(text::record_while_closed())
+                    .checked(record_while_closed)
+                    .on_click({
+                        let this = this.clone();
+                        move |_, _, cx| {
+                            let _ = this.update(cx, |t, cx| {
+                                t.record_while_closed = !t.record_while_closed;
+                                t.schedule_save(cx);
+                                cx.notify();
+                            });
+                        }
+                    });
+                menu.item(open_real).separator().item(search_item).item(skip_item).item(record_item)
             });
         let shortcut_tip: SharedString = match shortcut {
             Some(key) => text::shortcut_key_is(&key).into(),

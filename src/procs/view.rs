@@ -290,7 +290,8 @@ impl ProcessesView {
             copy_pending: None,
             born: Instant::now(),
             check_armed: false,
-            rules: crate::rules::loaded(),
+            // A window reopened from the tray must keep edits made since the initial load (48).
+            rules: crate::rules::saved().unwrap_or_else(crate::rules::loaded),
             rules_broken: crate::rules::broken().map(str::to_owned),
             _subs: subs,
         }
