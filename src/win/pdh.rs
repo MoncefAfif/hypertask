@@ -87,7 +87,6 @@ pub struct DeviceLoad {
 
 pub struct Counters {
     query: PDH_HQUERY,
-    history_only: bool,
     disk_idle: Option<PDH_HCOUNTER>,
     disk_read: Option<PDH_HCOUNTER>,
     disk_write: Option<PDH_HCOUNTER>,
@@ -135,7 +134,6 @@ impl Counters {
         };
         let detail = |path: &str| if history_only { None } else { add(path) };
         Some(Counters {
-            history_only,
             disk_idle: add(r"\PhysicalDisk(*)\% Idle Time"),
             disk_read: detail(r"\PhysicalDisk(*)\Disk Read Bytes/sec"),
             disk_write: detail(r"\PhysicalDisk(*)\Disk Write Bytes/sec"),
@@ -152,14 +150,16 @@ impl Counters {
         })
     }
 
-    pub fn sample(&mut self) -> DeviceLoad {
+    pub fn sample(&mut self, history_only: bool) -> DeviceLoad {
         if unsafe { PdhCollectQueryData(self.query) } != 0 {
             return DeviceLoad::default();
         }
         let gpu = array(self.gpu);
         let (gpu_load, gpu_by_adapter) = gpu_loads(gpu.as_deref());
-        let freq = value(self.cpu_freq, 0);
-        let perf = value(self.cpu_perf, NOCAP100);
+        // Reuse the same rate counters on minimize and restore. Skip details the charts never use (121).
+        let detail = |counter| if history_only { None } else { counter };
+        let freq = value(detail(self.cpu_freq), 0);
+        let perf = value(detail(self.cpu_perf), NOCAP100);
         let (rx, tx) = (array(self.net_rx), array(self.net_tx));
         let mut core_gaps = Vec::new();
         let core_time = read_array(self.core_time, 0, Some(&mut |name| {
@@ -174,16 +174,16 @@ impl Counters {
             gpu_memory: gpu_memory(array(self.gpu_dedicated), array(self.gpu_shared)),
             disks: disks(
                 array_with(self.disk_idle, NOCAP100),
-                array(self.disk_read),
-                array(self.disk_write),
-                array(self.disk_response),
+                array(detail(self.disk_read)),
+                array(detail(self.disk_write)),
+                array(detail(self.disk_response)),
             ),
             net_rx_bps: rx.map(|v| to_u64(v.iter().map(|(_, x)| x).sum())),
             net_tx_bps: tx.map(|v| to_u64(v.iter().map(|(_, x)| x).sum())),
             gpu: gpu_load,
             gpu_by_adapter,
             cpu_mhz: freq.zip(perf).map(|(f, p)| (f * p / 100.0).round().max(0.0) as u32),
-            gpu_by_pid: if self.history_only { HashMap::new() } else { gpu.as_deref().map(per_process).unwrap_or_default() },
+            gpu_by_pid: if history_only { HashMap::new() } else { gpu.as_deref().map(per_process).unwrap_or_default() },
         }
     }
 }
@@ -493,10 +493,10 @@ mod tests {
     #[test]
     fn a_second_sample_gives_values() {
         let mut c = Counters::open().expect("PDH");
-        let first = c.sample();
+        let first = c.sample(false);
         assert!(first.disks.iter().all(|d| d.read_bps == 0), "a rate needs two samples");
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        let s = c.sample();
+        let s = c.sample(false);
         assert!(!s.disks.is_empty());
         assert!(s.net_rx_bps.is_some());
         assert!(!s.cores.is_empty(), "no per-core counters");
