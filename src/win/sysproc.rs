@@ -119,6 +119,11 @@ pub fn processes(buf: &mut Vec<u64>) -> windows::core::Result<Vec<RawProc>> {
     }
 }
 
+/// The file names of every running program, in lower case.
+pub fn running_names() -> Option<std::collections::HashSet<String>> {
+    Some(processes(&mut Vec::new()).ok()?.into_iter().map(|p| p.name.to_lowercase()).collect())
+}
+
 /// Walks the entries of a `SystemProcessInformation` answer. Every entry and name is bounds-checked against the
 /// buffer, so a short or odd answer ends the walk instead of reading past it.
 fn parse(data: &[u8]) -> Vec<RawProc> {

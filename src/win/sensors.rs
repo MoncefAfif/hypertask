@@ -367,7 +367,19 @@ fn active_capture_users(capability: &str) -> Vec<DeviceUser> {
     let mut users = Vec::new();
     collect_capability_hive(HKEY_CURRENT_USER, capability, &mut users);
     collect_capability_hive(HKEY_LOCAL_MACHINE, capability, &mut users);
+    if users.iter().any(|u| u.detail.contains('\\'))
+        && let Some(running) = super::sysproc::running_names()
+    {
+        users.retain(|u| still_runs(u, &running));
+    }
     normalize_users(users)
+}
+
+/// Whether an app Windows has down as using the device runs at all. An app that crashed or was cut off with the PC never
+/// gets its stop time, and Windows keeps it as "in use" for good, even after it is uninstalled (a game that was long gone
+/// stood here as using the microphone). Only for desktop apps, whose entry is the path of the program.
+fn still_runs(user: &DeviceUser, running: &std::collections::HashSet<String>) -> bool {
+    !user.detail.contains('\\') || running.contains(&user.name.to_lowercase())
 }
 
 #[cfg(test)]
@@ -422,6 +434,18 @@ mod tests {
         assert!(!is_active_session(Some(134_387_214_662_381_106), Some(134_387_214_813_171_799)));
         assert!(!is_active_session(Some(0), Some(0)));
         assert!(!is_active_session(None, None));
+    }
+
+    #[test]
+    fn a_desktop_app_that_does_not_run_uses_no_microphone() {
+        let running = ["zoom.exe".to_string()].into();
+        assert!(still_runs(&non_packaged_user("C:#Program Files#Zoom#bin#Zoom.exe"), &running));
+        assert!(!still_runs(&non_packaged_user("D:#Games#Gone#game.exe"), &running));
+        // a packaged app's entry names no program to look for
+        assert!(still_runs(&packaged_user("Microsoft.WindowsCamera_8wekyb3d8bbwe"), &running));
+        // this test itself is among the running programs
+        let me = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().to_lowercase();
+        assert!(super::super::sysproc::running_names().unwrap().contains(&me));
     }
 
     #[test]
