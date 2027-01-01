@@ -5,6 +5,7 @@
 //! can be computed, and the interface shows "—" rather than a made-up zero.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use windows::Win32::System::Performance::{
     PDH_CSTATUS_INVALID_DATA, PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA,
@@ -99,6 +100,8 @@ pub struct Counters {
     core_time: Option<PDH_HCOUNTER>,
     gpu_dedicated: Option<PDH_HCOUNTER>,
     gpu_shared: Option<PDH_HCOUNTER>,
+    /// The adapters' byte totals at the last pass that found no network counters (see [`if_totals`]).
+    if_last: Option<(Instant, Totals)>,
 }
 
 // The query is only ever used from the collector thread that made it.
@@ -146,6 +149,7 @@ impl Counters {
             core_time: add(r"\Processor Information(*)\% Processor Time"),
             gpu_dedicated: add(r"\GPU Adapter Memory(*)\Dedicated Usage"),
             gpu_shared: add(r"\GPU Adapter Memory(*)\Shared Usage"),
+            if_last: None,
             query,
         })
     }
@@ -160,7 +164,18 @@ impl Counters {
         let detail = |counter| if history_only { None } else { counter };
         let freq = value(detail(self.cpu_freq), 0);
         let perf = value(detail(self.cpu_perf), NOCAP100);
-        let (rx, tx) = (array(self.net_rx), array(self.net_tx));
+        let (mut rx, mut tx) = (array(self.net_rx), array(self.net_tx));
+        // On some machines Windows has no network counters while all others work: the page said "No data" there. The adapters' own
+        // byte totals are read then. (The first pass of a healthy machine comes here too: a rate needs two samples.)
+        if rx.as_ref().is_none_or(Vec::is_empty) {
+            let now = (Instant::now(), if_totals());
+            if let Some((then, last)) = &self.if_last {
+                (rx, tx) = if_rates(last, &now.1, now.0.duration_since(*then).as_secs_f64());
+            }
+            self.if_last = Some(now);
+        } else {
+            self.if_last = None;
+        }
         let mut core_gaps = Vec::new();
         let core_time = read_array(self.core_time, 0, Some(&mut |name| {
             if core_gaps.len() < 1024 && let Some(id) = core_instance(name) {
@@ -354,6 +369,53 @@ fn nics(rx: Option<&[(String, f64)]>, tx: Option<&[(String, f64)]>) -> Vec<NicLo
     out
 }
 
+/// An adapter's description as the counters write it.
+fn counter_name(description: &str) -> String {
+    description.chars().map(|c| match c { '(' => '[', ')' => ']', '#' | '/' | '\\' => '_', c => c }).collect()
+}
+
+/// Bytes received and sent, by adapter name.
+type Totals = HashMap<String, (u64, u64)>;
+
+/// The bytes each network card has received and sent since it came up. Only real cards: what goes through a tunnel or a virtual
+/// switch goes through a card as well.
+fn if_totals() -> Totals {
+    use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+    let mut out = HashMap::new();
+    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    if unsafe { GetIfTable2(&mut table) }.0 != 0 || table.is_null() {
+        return out;
+    }
+    // SAFETY: Windows made the table and says how many rows it has; it is freed below, after the last use.
+    let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize) };
+    for row in rows {
+        // bit 0: a hardware interface; bit 1: a filter's view of one, with the same bytes again
+        if row.InterfaceAndOperStatusFlags._bitfield & 0b11 != 0b01 {
+            continue;
+        }
+        let end = row.Description.iter().position(|&c| c == 0).unwrap_or(row.Description.len());
+        out.insert(counter_name(&String::from_utf16_lossy(&row.Description[..end])), (row.InOctets, row.OutOctets));
+    }
+    unsafe { FreeMibTable(table.cast()) };
+    out
+}
+
+type Rates = Option<Vec<(String, f64)>>;
+
+/// Received and sent bytes per second between two readings of [`if_totals`]. A card that was not there before has no rate yet; one
+/// whose total went back (it was reset) counts as 0.
+fn if_rates(last: &Totals, now: &Totals, secs: f64) -> (Rates, Rates) {
+    if now.is_empty() || secs <= 0.0 {
+        return (None, None);
+    }
+    let both = || now.iter().filter_map(|(name, n)| last.get(name).map(|l| (name, l, n)));
+    let rate = |a: u64, b: u64| b.saturating_sub(a) as f64 / secs;
+    (
+        Some(both().map(|(name, l, n)| (name.clone(), rate(l.0, n.0))).collect()),
+        Some(both().map(|(name, l, n)| (name.clone(), rate(l.1, n.1))).collect()),
+    )
+}
+
 /// Dedicated and shared memory in use per adapter; an adapter needs its dedicated counter to be listed.
 fn gpu_memory(dedicated: Option<Vec<(String, f64)>>, shared: Option<Vec<(String, f64)>>) -> Vec<GpuMemory> {
     let shared_of = |name: &str| {
@@ -488,6 +550,42 @@ mod tests {
         assert_eq!((m[0].adapter.as_str(), m[0].dedicated, m[0].shared), ("luid_0x0_0x1_phys_0", 500_000_000, 0));
         assert_eq!((m[1].dedicated, m[1].shared), (2_000_000_000, 100_000_000));
         assert!(gpu_memory(None, Some(vec![i("x", 1.0)])).is_empty());
+    }
+
+    #[test]
+    fn rates_come_from_the_adapters_totals_when_there_are_no_counters() {
+        let t = |v: &[(&str, u64, u64)]| v.iter().map(|&(n, r, s)| (n.to_string(), (r, s))).collect::<HashMap<_, _>>();
+        let last = t(&[("Wi-Fi", 1000, 500), ("Reset", 9000, 9000)]);
+        let now = t(&[("Wi-Fi", 5000, 700), ("Reset", 10, 10), ("New", 77, 77)]);
+        let (rx, tx) = if_rates(&last, &now, 2.0);
+        assert_eq!(
+            nics(rx.as_deref(), tx.as_deref()),
+            vec![NicLoad { name: "Reset".into(), rx_bps: 0, tx_bps: 0 }, NicLoad { name: "Wi-Fi".into(), rx_bps: 2000, tx_bps: 100 }]
+        );
+        assert_eq!(if_rates(&last, &t(&[]), 1.0), (None, None));
+        assert_eq!(counter_name("Intel(R) Wi-Fi 6 #2"), "Intel[R] Wi-Fi 6 _2");
+    }
+
+    #[test]
+    fn minimized_charts_still_read_adapter_totals_without_network_counters() {
+        let mut c = Counters::open().expect("PDH");
+        c.net_rx = None;
+        c.net_tx = None;
+        let history = c.sample(true);
+        assert!(history.cpu_mhz.is_none() && history.gpu_by_pid.is_empty());
+        assert!(c.if_last.is_some(), "the next rate needs the minimized reading (121)");
+    }
+
+    #[test]
+    fn the_cards_named_from_their_totals_are_those_of_the_counters() {
+        let mut c = Counters::open().expect("PDH");
+        c.sample(false);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let counters: Vec<String> = c.sample(false).nics.into_iter().map(|n| n.name).collect();
+        let totals = if_totals();
+        println!("{counters:?}\n{totals:?}");
+        assert!(totals.values().any(|t| t.0 > 0) || counters.is_empty());
+        assert!(totals.iter().filter(|(_, t)| t.0 > 0).all(|(n, _)| counters.is_empty() || counters.contains(n)));
     }
 
     #[test]
